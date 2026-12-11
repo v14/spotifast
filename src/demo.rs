@@ -1724,6 +1724,28 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             }
             // A Spotify mix whose songs carry only the epoch Spotify stamps on
             // dates it never recorded.
+            // Spotify DJ leads Made for you, where Spotify puts it. The card
+            // shows only while this computer's player is the target, so the
+            // displayed song plays here.
+            "dj" => {
+                play_here(app);
+                app.local.playback = crate::player::Playback::Playing;
+                if let Loadable::Loaded(playlists) = &mut app.home.made_for_you {
+                    let id = crate::made_for_you::DJ_URI.trim_start_matches("spotify:playlist:");
+                    playlists.insert(
+                        0,
+                        Playlist {
+                            id: id.into(),
+                            name: "DJ".into(),
+                            uri: crate::made_for_you::DJ_URI.into(),
+                            description: Some("Your personal AI DJ".into()),
+                            images: image(299),
+                            tracks: None,
+                            ..playlist(0)
+                        },
+                    );
+                }
+            }
             "undated-mix" => {
                 if let Some(page) = app.playlist_pages.get_mut("pl0") {
                     for item in &mut page.items.items {
@@ -8306,6 +8328,39 @@ mod tests {
                 );
             }
         }
+        app.backend.shutdown();
+    }
+
+    /// Spotify DJ's card shows in Made for you only while the built-in
+    /// player, the one that can play DJ, is the target.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn made_for_you_shows_dj_only_where_it_can_play() {
+        let (ctx, mut app) = accessible_app("home-dj");
+        apply_flags(&mut app, None, Some("dj"));
+        let view = crate::ui::home::show;
+        let size = egui::vec2(1280.0, 3200.0);
+        let shows_dj = |app: &mut App| {
+            view_frame_sized(&ctx, app, vec![], view, size);
+            let text = view_frame_sized(&ctx, app, vec![], view, size);
+            assert!(text.iter().any(|(text, _)| text == "Made for you"));
+            text.iter().any(|(text, _)| text == "DJ")
+        };
+
+        // #given this computer's player as the target, as the flag leaves it
+        assert!(app.plays_dj());
+        // #then the DJ card is there
+        assert!(shows_dj(&mut app), "the built-in player plays DJ");
+
+        // #given another device chosen, and nothing playing here
+        app.local.playback = crate::player::Playback::Stopped;
+        app.selected_device = Some("another-device".into());
+        assert!(!app.plays_dj());
+        // #then the card is gone, and the rest of the shelf stays
+        assert!(
+            !shows_dj(&mut app),
+            "another device is not known to play DJ"
+        );
         app.backend.shutdown();
     }
 

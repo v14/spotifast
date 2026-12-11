@@ -2112,6 +2112,14 @@ impl App {
         }
     }
 
+    /// Whether Spotify DJ can play here. Only the built-in player can:
+    /// librespot resolves DJ's playlist to the session that holds its songs
+    /// and speaks its lines. Soloist loads it as an empty playlist, and
+    /// another device is not known to take it.
+    pub fn plays_dj(&self) -> bool {
+        self.target() == Target::Local
+    }
+
     /// Soloist's own local process still uses the remote command path and
     /// queue capabilities. Its private audio route is tracked separately.
     pub fn targets_own_soloist(&self) -> bool {
@@ -6747,9 +6755,7 @@ impl App {
                         .collect()
                 })
             });
-            if let Some(mut playlists) = playlists {
-                playlists
-                    .retain(|playlist| playlist.uri != crate::made_for_you::UNSUPPORTED_DJ_URI);
+            if let Some(playlists) = playlists {
                 home.made_for_you = Loadable::Loaded(playlists);
                 home.made_for_you_personalized = personalized;
             }
@@ -11263,12 +11269,16 @@ impl App {
         // starts first; otherwise choose a random starting track.
         let mut request = request;
         self.queue_shuffle_pending = None;
+        // DJ picks its own order, and each of its lines introduces the song
+        // after it, so it never plays shuffled, as in Spotify's own apps.
+        let dj = request.context_uri.as_deref() == Some(crate::made_for_you::DJ_URI);
+        let shuffle_first = shuffle_first && !dj;
         if shuffle_first {
             self.shuffle_wanted = true;
             self.shuffle_set_at = Some(Instant::now());
             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         }
-        let shuffle = shuffle_first || self.shuffle_wanted;
+        let shuffle = (shuffle_first || self.shuffle_wanted) && !dj;
         if request.offset_uri.is_none()
             && request.offset_position.is_none()
             && request.uris.is_empty()
@@ -37023,6 +37033,42 @@ mod tests {
         let request = app.queued_play.as_ref().unwrap();
         assert_eq!(request.offset_uri, None);
         assert_eq!(request.offset_position, None);
+    }
+
+    /// DJ chooses its own order and introduces the song after each line, so
+    /// neither Shuffle Play nor shuffle left on shuffles it. Other contexts
+    /// still load shuffled.
+    #[test]
+    fn dj_never_loads_shuffled() {
+        let mut app = headless_app();
+        app.local_ready = true;
+        app.local = LocalState {
+            connected: true,
+            ..Default::default()
+        };
+        let shuffles = |app: &mut App, context: &str, shuffle_first: bool| {
+            app.play_request(PlayRequest::context(context), shuffle_first);
+            app.backend
+                .take_player_commands()
+                .into_iter()
+                .any(|command| match command {
+                    PlayerCommand::Load(spec) => spec.shuffle == Some(true),
+                    PlayerCommand::Shuffle(on) => on,
+                    _ => false,
+                })
+        };
+        for (shuffle_wanted, shuffle_first) in [(true, false), (false, true), (true, true)] {
+            app.shuffle_wanted = shuffle_wanted;
+            assert!(
+                !shuffles(&mut app, crate::made_for_you::DJ_URI, shuffle_first),
+                "DJ, shuffle_wanted={shuffle_wanted}, shuffle_first={shuffle_first}"
+            );
+            app.shuffle_wanted = shuffle_wanted;
+            assert!(
+                shuffles(&mut app, "spotify:playlist:other", shuffle_first),
+                "a playlist, shuffle_wanted={shuffle_wanted}, shuffle_first={shuffle_first}"
+            );
+        }
     }
 
     #[test]

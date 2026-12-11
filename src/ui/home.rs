@@ -327,7 +327,15 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
 fn made_for_you(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let (playlists, loading, failure) = match &app.home.made_for_you {
-        Loadable::Loaded(playlists) => (playlists.clone(), false, None),
+        Loadable::Loaded(playlists) => {
+            let plays_dj = app.plays_dj();
+            let playlists = playlists
+                .iter()
+                .filter(|playlist| plays_dj || playlist.uri != crate::made_for_you::DJ_URI)
+                .cloned()
+                .collect();
+            (playlists, false, None)
+        }
         Loadable::Loading | Loadable::NotLoaded => (Vec::new(), true, None),
         Loadable::Failed(error) => (Vec::new(), false, Some(error.clone())),
     };
@@ -470,7 +478,9 @@ fn playlist_cards(app: &mut App, ui: &mut egui::Ui, menu: &str, playlists: &[Pla
             &subtitle,
             widgets::CardCover::square(playing_here),
         );
-        if card.play {
+        // DJ has no list of songs to open, so the whole card plays it.
+        let dj = playlist.uri == crate::made_for_you::DJ_URI;
+        if card.play || (dj && card.clicked) {
             if context_here {
                 app.actions.push(Action::TogglePlay);
             } else {
@@ -480,8 +490,7 @@ fn playlist_cards(app: &mut App, ui: &mut egui::Ui, menu: &str, playlists: &[Pla
                     offset_index: None,
                 });
             }
-        }
-        if card.clicked {
+        } else if card.clicked {
             app.actions
                 .push(Action::Open(Page::Playlist(playlist.id.clone())));
         }

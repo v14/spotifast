@@ -195,6 +195,16 @@ librespot provides:
   playback session. Sonos receivers are discovered on the local network;
   the Web API alone cannot start or control them.
 - Songs and podcast episodes.
+- Spotify DJ, with its spoken lines, through Spotifast's fork
+  ([librespot#1797](https://github.com/librespot-org/librespot/pull/1797)).
+  DJ's playlist holds no songs: librespot resolves it to the DJ session,
+  which Spotify extends one set at a time, and has Spotify voice each line
+  before or after its song. Only this player can play it: Soloist loads it
+  as an empty playlist, so Made for you shows the DJ card only while this
+  computer's own player is chosen. DJ never plays shuffled. librespot does
+  not tell Spotify the account's language, so a DJ set to another language
+  may speak English or stay silent. Asking DJ for something by voice or text
+  stays in Spotify's apps.
 - Local files that a playlist lists, played from the local files folder chosen
   in Settings and its subfolders. Spotify keeps only a local file's artist,
   album, title and length, so the player matches each `spotify:local:` entry
@@ -242,9 +252,6 @@ The Web API and librespot do not provide these features:
   generates these for its own clients. Spotifast only has plain shuffle.
   A Blend that a Spotify app already made opens like any playlist, with
   who added each song, but Spotifast cannot start or manage one.
-- **Spotify DJ.** Its special playlist context does not expose playable tracks
-  to librespot, so Spotifast leaves its card out of Made for you. See
-  [librespot issue #1604](https://github.com/librespot-org/librespot/issues/1604).
 - **Lossless through librespot.** librespot does not receive lossless streams.
   The optional [Soloist player](/soloist/) uses Spotify's own implementation.
   Its API does not report the delivered format or expose raw audio for
