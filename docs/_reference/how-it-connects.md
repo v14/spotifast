@@ -730,6 +730,13 @@ wait. The song being loaded asks again after each wait, up to three times,
 before Spotifast reports the refusal; the next song's key is not prefetched
 during a wait.
 
+Skips pressed less than 400 ms apart go to librespot together. The first
+starts loading at once; the ones behind it wait for a pause of that length, so
+the songs in between are dropped before their audio keys are asked for. The
+player bar and the queue follow every press immediately, the song playing
+falls silent at the first one, and Previous still goes back through each
+skipped song.
+
 Spotify also pushes the Connect cluster to the session over its existing
 Dealer connection whenever playback changes anywhere. Spotifast reads the
 active device, collection, song and its position, play or pause, shuffle,

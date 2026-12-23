@@ -214,8 +214,9 @@ struct AssumedContext {
 /// A track the interface shows before playback has reported its new state.
 ///
 /// Local engine events are ordered, so its next track report settles the
-/// intent. Remote playback is polled and may lag; one contradictory poll is
-/// ignored and a second one settles on what Spotify actually reports.
+/// intent, unless it names a song the listener has already moved on from.
+/// Remote playback is polled and may lag; one contradictory poll is ignored
+/// and a second one settles on what Spotify actually reports.
 struct TrackIntent {
     uri: String,
     position_ms: u32,
@@ -224,6 +225,9 @@ struct TrackIntent {
 }
 
 /// The row a song was started from, so a list holding that song more than
+    /// Songs asked for on the way to this one and left before the engine
+    /// reported them. One of these starting is old news.
+    passed: Vec<String>,
 /// once marks only the copy that was chosen.
 struct PlayedRow {
     /// The playlist, album or collection the row belongs to.
@@ -2364,11 +2368,24 @@ impl App {
         self.intent_track = Some(TrackIntent {
             uri,
             position_ms,
+        let passed = match self.intent_track.take() {
+            Some(before)
+                if before.confirmation == TrackConfirmation::Local
+                    && confirmation == TrackConfirmation::Local
+                    && self.intent_held(&before) =>
+            {
+                let mut passed = before.passed;
+                passed.push(before.uri);
+                passed
+            }
+            _ => Vec::new(),
+        };
             at: Instant::now(),
             confirmation,
         });
     }
 
+            passed,
     /// Whether the song the user asked for is still shown over what a
     /// playback surface reports. It is for a few seconds, while a play
     /// waits for the engine, and for as long as this computer's engine is
@@ -2384,8 +2401,21 @@ impl App {
     }
 
     /// The local engine is the playback authority. A real track change wins
-    /// even when the queue's optimistic guess named a different track.
+    /// even when the queue's optimistic guess named a different track. The
+    /// caller rules out songs that were [passed already](Self::passed_already).
     fn reconcile_local_track_intent(&mut self, track_changed: bool, reported: Option<&str>) {
+    /// Whether the engine starting `uri` is a song the user has already
+    /// skipped past, still loading when they moved on. The one they chose
+    /// stays shown.
+    fn passed_already(&self, uri: Option<&str>) -> bool {
+        self.intent_track.as_ref().is_some_and(|intent| {
+            self.intent_held(intent)
+                && uri.is_some_and(|uri| {
+                    uri != intent.uri && intent.passed.iter().any(|passed| passed == uri)
+                })
+        })
+    }
+
         let settled = self.intent_track.as_ref().is_some_and(|intent| {
             matches!(intent.confirmation, TrackConfirmation::Local)
                 && (track_changed || reported == Some(intent.uri.as_str()))
@@ -4164,13 +4194,14 @@ impl App {
                 self.clear_play_pending();
             }
         }
-        if state.track != self.local.track {
-            self.clear_play_pending();
+        let reported = state.track.as_ref().map(|track| track.uri.as_str());
+        let passed = track_changed && self.passed_already(reported);
+        if !passed {
+            if state.track != self.local.track {
+                self.clear_play_pending();
+            }
+            self.reconcile_local_track_intent(track_changed, reported);
         }
-        self.reconcile_local_track_intent(
-            track_changed,
-            state.track.as_ref().map(|track| track.uri.as_str()),
-        );
         let held_volume = self.held_local_volume(state.volume);
         if held_volume.is_none() && state.volume != self.settings.volume {
             self.settings.volume = state.volume;
@@ -4253,7 +4284,12 @@ impl App {
             self.on_now_playing_changed();
         }
         if reconnected {
+            let start_pending = self.queue_start_pending.clone();
             self.replay_queued_play();
+            if passed {
+                // The queue already moved for the song that comes next.
+                self.queue_start_pending = start_pending;
+            }
             // Retry names requested before the session connected.
             let unresolved: Vec<String> = self
                 .user_names
@@ -21692,6 +21728,104 @@ mod tests {
         assert_eq!(
             app.current_track_uri().as_deref(),
             Some("spotify:track:b"),
+    /// The engine starting `uri`, as it reports a song that finished loading.
+    fn engine_starts(app: &mut App, uri: &str) {
+        let mut state = app.local.clone();
+        state.track = Some(crate::player::LocalTrack {
+            uri: uri.into(),
+            ..Default::default()
+        });
+        state.playback = Playback::Playing;
+        state.track_sequence = state.track_sequence.wrapping_add(1);
+        app.handle_local(state);
+    }
+
+    /// Skipping quickly outruns the engine: a song already skipped past can
+    /// finish loading after the listener has moved on. Its report must not
+    /// put it back in the player bar.
+    #[test]
+    fn a_skipped_song_that_starts_late_does_not_replace_the_chosen_one() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.local.connected = true;
+        engine_starts(&mut app, "spotify:track:a");
+        app.queue = loaded_queue(
+            "spotify:track:a",
+            &["spotify:track:b", "spotify:track:c", "spotify:track:d"],
+        );
+        for _ in 0..3 {
+            app.apply(Action::Next, &ctx);
+        }
+
+        for late in ["spotify:track:b", "spotify:track:c"] {
+            engine_starts(&mut app, late);
+            assert_eq!(
+                app.current_track_uri().as_deref(),
+                Some("spotify:track:d"),
+                "{late} was already skipped"
+            );
+            assert_eq!(
+                queue_uris(&app),
+                (Some("spotify:track:d".into()), Vec::new())
+            );
+        }
+
+        engine_starts(&mut app, "spotify:track:d");
+        assert!(app.intent_track.is_none(), "the chosen song settles it");
+        assert_eq!(app.current_track_uri().as_deref(), Some("spotify:track:d"));
+    }
+
+    /// Only songs the listener skipped are held back. Anything else the
+    /// engine starts is what really plays.
+    #[test]
+    fn a_song_nobody_skipped_wins_over_the_one_expected() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.local.connected = true;
+        engine_starts(&mut app, "spotify:track:a");
+        app.queue = loaded_queue("spotify:track:a", &["spotify:track:b", "spotify:track:c"]);
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Next, &ctx);
+
+        engine_starts(&mut app, "spotify:track:other");
+        assert_eq!(
+            app.current_track_uri().as_deref(),
+            Some("spotify:track:other")
+        );
+    }
+
+    /// A late start of a skipped song leaves the queue alone, so the start
+    /// of the chosen one must not consume another queued copy of it.
+    #[test]
+    fn a_late_skipped_song_does_not_cost_a_queued_copy() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.local.connected = true;
+        engine_starts(&mut app, "spotify:track:a");
+        app.manual_queue = vec![
+            "spotify:track:b".into(),
+            "spotify:track:c".into(),
+            "spotify:track:c".into(),
+        ];
+        app.queue = loaded_queue(
+            "spotify:track:a",
+            &["spotify:track:b", "spotify:track:c", "spotify:track:c"],
+        );
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Next, &ctx);
+
+        engine_starts(&mut app, "spotify:track:b");
+        engine_starts(&mut app, "spotify:track:c");
+        assert_eq!(app.manual_queue, vec!["spotify:track:c".to_string()]);
+        assert_eq!(
+            queue_uris(&app),
+            (
+                Some("spotify:track:c".into()),
+                vec!["spotify:track:c".into()]
+            )
+        );
+    }
+
             "Next marks its queue head immediately"
         );
 

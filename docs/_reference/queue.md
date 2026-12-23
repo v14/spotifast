@@ -121,7 +121,9 @@ not consume a queue row or restore an older queue saved on this computer.
    occurrence leaves: another copy you queued remains until its own turn.
 
 4. **Next removes the top row right away.** The app doesn't wait for
-   Spotify to confirm it.
+   Spotify to confirm it. Pressed several times in a row, it stays on the
+   last song chosen: one skipped on the way that starts late is neither
+   shown nor allowed to change the queue.
 
 5. **Playing a row from the queue skips to it.** The rows above it are
    skipped and removed, as if you had pressed Next down to it. The rows

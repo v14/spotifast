@@ -100,6 +100,9 @@ pub const BUFFER_MS_RANGE: std::ops::RangeInclusive<u32> = 20..=500;
 pub struct AudioControl {
     target: Mutex<AudioTarget>,
     waiting_for_track: AtomicBool,
+    /// More skips are on their way to librespot, so a song that starts now
+    /// has been skipped already and must not be heard.
+    skips_held: AtomicBool,
     reset_output: AtomicBool,
     reset_processing: AtomicBool,
     /// The player thread waits on the output (opening it, or for room in
@@ -128,6 +131,7 @@ impl AudioControl {
         Arc::new(Self {
             target: Mutex::new(AudioTarget::default()),
             waiting_for_track: AtomicBool::new(false),
+            skips_held: AtomicBool::new(false),
             reset_output: AtomicBool::new(false),
             reset_processing: AtomicBool::new(false),
             output_busy: AtomicBool::new(false),
@@ -183,9 +187,17 @@ impl AudioControl {
         self.reset_processing.store(true, Ordering::SeqCst);
     }
 
-    /// Opens the write gate once librespot has left the old decoder behind.
+    /// Opens the write gate once librespot has left the old decoder behind,
+    /// unless the song it moved to has been skipped as well.
     pub fn track_changed(&self) {
-        self.waiting_for_track.store(false, Ordering::SeqCst);
+        if !self.skips_held.load(Ordering::SeqCst) {
+            self.waiting_for_track.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether skips are being held back, to go out together.
+    pub fn hold_skips(&self, held: bool) {
+        self.skips_held.store(held, Ordering::SeqCst);
     }
 
     /// Whether the player thread is waiting on the output right now. A slow
@@ -1638,6 +1650,22 @@ mod tests {
             assert!(output.by_ref().take(100).all(|sample| sample == 1.0));
             assert!(!control.take_reset());
         }
+    }
+
+    /// The first song of a run of skips can start while the later skips are
+    /// held back. It stays silent; the song after them does not.
+    #[test]
+    fn a_song_already_skipped_past_stays_silent() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        control.hold_skips(true);
+        control.interrupt();
+        control.track_changed();
+        assert!(control.waiting_for_track());
+
+        control.hold_skips(false);
+        assert!(control.waiting_for_track(), "until the chosen song starts");
+        control.track_changed();
+        assert!(!control.waiting_for_track());
     }
 
     #[test]

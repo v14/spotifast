@@ -543,9 +543,109 @@ impl KeptPlayer {
     }
 }
 
+/// How long after a skip the next one is held back. Every Next makes
+/// librespot load the song it lands on, and a load asks Spotify for the
+/// song's audio key. Spotify rations those: asked for one per press while
+/// someone skips quickly, it refuses them all for seconds at a time, the
+/// song they stopped on included.
+const SKIP_GAP: Duration = Duration::from_millis(400);
+
+/// Skips pressed in quick succession. The first goes out at once; the ones
+/// close behind it wait for a pause and go out together, so librespot drops
+/// the songs in between before it asks for their keys. All of them do go
+/// out: Previous still walks back through the skipped songs.
+struct Skips {
+    run: Mutex<SkipRun>,
+    audio: Arc<AudioControl>,
+    next: Box<dyn Fn() -> Result<()> + Send + Sync>,
+}
+
+#[derive(Default)]
+struct SkipRun {
+    held: usize,
+    /// A skip before this joins the run.
+    until: Option<tokio::time::Instant>,
+}
+
+impl Skips {
+    fn new(
+        audio: Arc<AudioControl>,
+        next: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            run: Mutex::default(),
+            audio,
+            next: Box::new(next),
+        })
+    }
+
+    /// Skips one song, now or with the run it belongs to. The song playing
+    /// falls silent at once either way when it `interrupts_audio`.
+    fn skip(self: &Arc<Self>, interrupts_audio: bool) -> Result<()> {
+        let mut run = lock(&self.run);
+        let now = tokio::time::Instant::now();
+        let hold = run.held > 0 || run.until.is_some_and(|until| now < until);
+        run.until = Some(now + SKIP_GAP);
+        if hold {
+            run.held += 1;
+            self.audio.hold_skips(true);
+            if run.held == 1 {
+                tokio::spawn(Arc::clone(self).send_after_pause());
+            }
+        }
+        if interrupts_audio {
+            self.audio.interrupt();
+        }
+        if hold { Ok(()) } else { (self.next)() }
+    }
+
+    async fn send_after_pause(self: Arc<Self>) {
+        loop {
+            let until = {
+                let mut run = lock(&self.run);
+                match run.until {
+                    Some(until) if run.held > 0 && tokio::time::Instant::now() < until => until,
+                    _ => {
+                        if let Err(error) = self.send(&mut run) {
+                            log::warn!("held skips were lost: {error:#}");
+                            self.audio.stopped();
+                        }
+                        return;
+                    }
+                }
+            };
+            tokio::time::sleep_until(until).await;
+        }
+    }
+
+    /// Sends what is held back, before a command that must come after it.
+    fn flush(&self) -> Result<()> {
+        self.send(&mut lock(&self.run))
+    }
+
+    /// Forgets what is held back: the session is closing.
+    fn discard(&self) {
+        lock(&self.run).held = 0;
+        self.audio.hold_skips(false);
+    }
+
+    /// Sends under the run's lock, so no command overtakes it.
+    fn send(&self, run: &mut SkipRun) -> Result<()> {
+        let held = std::mem::take(&mut run.held);
+        if held == 0 {
+            return Ok(());
+        }
+        log::info!("sending {held} quick skips together");
+        run.until = Some(tokio::time::Instant::now() + SKIP_GAP);
+        self.audio.hold_skips(false);
+        (0..held).try_for_each(|_| (self.next)())
+    }
+}
+
 pub struct Engine {
     player: Arc<Player>,
     spirc: Arc<Spirc>,
+    skips: Arc<Skips>,
     session: Session,
     mixer: Arc<dyn Mixer>,
     device_id: String,
@@ -683,9 +783,15 @@ impl Engine {
         });
 
         let device_id = config.device_id();
+        let spirc = Arc::new(spirc);
+        let skips = {
+            let spirc = Arc::clone(&spirc);
+            Skips::new(Arc::clone(&audio), move || Ok(spirc.next()?))
+        };
         Ok(Self {
             player,
-            spirc: Arc::new(spirc),
+            spirc,
+            skips,
             session,
             mixer,
             device_id,
@@ -966,6 +1072,7 @@ impl Engine {
     pub fn shutdown(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.skips.discard();
         let _ = self.spirc.shutdown();
         self.player.stop();
     }
@@ -975,6 +1082,7 @@ impl Engine {
     pub fn close_session(&self) {
         self.closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.skips.discard();
         let _ = self.spirc.shutdown();
     }
 
@@ -1035,10 +1143,19 @@ impl Engine {
             &self.state.lock().unwrap_or_else(|p| p.into_inner()),
             &command,
         );
-        if interrupts_audio {
-            self.audio.interrupt();
-        }
-        let result = self.send_command(command);
+        let result = if command == PlayerCommand::Next {
+            self.skips.skip(interrupts_audio)
+        } else {
+            // The volume has no order to keep with skips.
+            let flushed = match &command {
+                PlayerCommand::Volume(_) | PlayerCommand::VolumePreview(_) => Ok(()),
+                _ => self.skips.flush(),
+            };
+            if interrupts_audio {
+                self.audio.interrupt();
+            }
+            flushed.and_then(|()| self.send_command(command))
+        };
         if interrupts_audio && result.is_err() {
             self.audio.stopped();
         }
@@ -1049,6 +1166,7 @@ impl Engine {
         let spirc = &self.spirc;
         match command {
             PlayerCommand::Toggle => spirc.play_pause()?,
+            // `command` hands these to `skips`, which paces them.
             PlayerCommand::Next => spirc.next()?,
             PlayerCommand::Previous => spirc.prev()?,
             PlayerCommand::ClearQueue => spirc.clear_queue()?,
@@ -2422,6 +2540,71 @@ mod tests {
             &playing,
             &PlayerCommand::Seek(10)
         ));
+    }
+
+    /// Counts the skips that reach librespot.
+    fn counted_skips() -> (Arc<Skips>, Arc<std::sync::atomic::AtomicUsize>) {
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&sent);
+        let skips = Skips::new(
+            AudioControl::new(crate::sink::DEFAULT_BUFFER_MS),
+            move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        (skips, sent)
+    }
+
+    /// Each skip that reaches librespot on its own can cost an audio key,
+    /// and Spotify refuses them when they are asked for quickly.
+    #[tokio::test(start_paused = true)]
+    async fn quick_skips_go_out_together_once_they_pause() {
+        let (skips, sent) = counted_skips();
+        let sent = || sent.load(std::sync::atomic::Ordering::SeqCst);
+
+        skips.skip(true).unwrap();
+        assert_eq!(sent(), 1, "a single skip does not wait");
+        for _ in 0..4 {
+            tokio::time::sleep(SKIP_GAP / 2).await;
+            skips.skip(true).unwrap();
+            assert_eq!(sent(), 1, "the ones behind it do");
+        }
+
+        tokio::time::sleep(SKIP_GAP - Duration::from_millis(10)).await;
+        assert_eq!(sent(), 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(sent(), 5, "none is lost");
+
+        tokio::time::sleep(SKIP_GAP * 2).await;
+        assert_eq!(sent(), 5);
+        skips.skip(true).unwrap();
+        assert_eq!(sent(), 6, "after a pause a skip goes out at once again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_skips_go_out_before_the_command_that_follows_them() {
+        let (skips, sent) = counted_skips();
+        let sent = || sent.load(std::sync::atomic::Ordering::SeqCst);
+
+        for _ in 0..3 {
+            skips.skip(true).unwrap();
+        }
+        assert_eq!(sent(), 1);
+        skips.flush().unwrap();
+        assert_eq!(sent(), 3);
+        tokio::time::sleep(SKIP_GAP * 3).await;
+        assert_eq!(sent(), 3, "and only once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closing_session_forgets_held_skips() {
+        let (skips, sent) = counted_skips();
+        skips.skip(true).unwrap();
+        skips.skip(true).unwrap();
+        skips.discard();
+        tokio::time::sleep(SKIP_GAP * 3).await;
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Spotify making this Connect device inactive must not be mistaken for
