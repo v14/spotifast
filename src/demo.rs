@@ -6494,6 +6494,32 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A search running behind the results on screen moves none of them.
+    #[test]
+    fn a_running_search_leaves_the_last_results_where_they_are() {
+        let (ctx, mut app) = accessible_app("held-search");
+        search_frame(&ctx, &mut app, vec![]);
+        let before = search_frame(&ctx, &mut app, vec![]);
+        assert!(before.len() > 10, "the demo search has results");
+
+        app.search.serial += 1;
+        app.search.results_query = std::mem::replace(&mut app.search.committed, "bonob".into());
+        app.search.catalogue_pending = true;
+        app.search.asked_at = Some(std::time::Instant::now());
+        search_frame(&ctx, &mut app, vec![]);
+        let mut held = search_frame(&ctx, &mut app, vec![]);
+        held.retain(|(label, _)| label != "Loading…");
+        assert_eq!(held, before);
+
+        // Kept waiting, the page says so instead.
+        app.search.asked_at = None;
+        search_frame(&ctx, &mut app, vec![]);
+        let text = search_frame(&ctx, &mut app, vec![]);
+        assert!(text.iter().any(|(label, _)| label == "Loading…"));
+        assert!(text.len() < before.len());
+        app.backend.shutdown();
+    }
+
     fn search_frame(
         ctx: &egui::Context,
         app: &mut App,

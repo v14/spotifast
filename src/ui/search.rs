@@ -30,17 +30,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some(filter) = widgets::chips(ui, &palette, &options, app.search.filter) {
         app.actions.push(Action::SetSearchFilter(filter));
     }
-    ui.add_space(12.0);
+    let gap = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), CHIPS_GAP));
+    ui.add_space(CHIPS_GAP);
     let pending = app.search.catalogue_pending || app.search.playlists_pending;
-    if pending {
+    let current = app.search_results_current() || app.search_results_held();
+    let showing = current
+        && app
+            .search
+            .results
+            .get()
+            .is_some_and(|results| !results.is_empty());
+    if pending && showing {
+        loading_mark(app, ui, gap);
+    } else if pending {
         widgets::loading_row(ui, &palette, app.locale);
     }
     if let Some(error) = app.search.error.clone() {
         widgets::error_row(ui, app, &error, None);
     }
     let results = match &app.search.results {
-        Loadable::Loaded(results) => results.clone(),
-        Loadable::Loading | Loadable::NotLoaded => {
+        Loadable::Loaded(results) if current => results.clone(),
+        Loadable::Loaded(_) | Loadable::Loading | Loadable::NotLoaded => {
             if !pending {
                 widgets::skeleton_rows(ui, &palette, app.locale, 6);
             }
@@ -87,6 +97,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let can_load = app.can_load_more_search().is_some();
         widgets::load_more_when_near_end(ui, app, Page::Search, can_load);
     }
+}
+
+/// The space between the filter chips and the results.
+const CHIPS_GAP: f32 = 12.0;
+
+/// Says that a search is running in the gap above the results already shown,
+/// where it moves none of them.
+fn loading_mark(app: &App, ui: &mut egui::Ui, gap: Rect) {
+    let mark = Rect::from_min_size(gap.min + vec2(8.0, 0.0), Vec2::splat(gap.height()));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(mark));
+    let label = gettext(app.locale, "Loading…");
+    theme::spinner(&mut child, gap.height(), app.palette.accent).widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, label.as_ref())
+    });
 }
 
 fn recent(app: &mut App, ui: &mut egui::Ui) {
@@ -137,7 +161,11 @@ fn recent(app: &mut App, ui: &mut egui::Ui) {
 fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
     let palette = app.palette;
     let locale = app.locale;
-    let query = app.search.committed.to_lowercase();
+    let query = if app.search_results_current() {
+        app.search.committed.to_lowercase()
+    } else {
+        app.search.results_query.to_lowercase()
+    };
     let top_artist = results
         .artists
         .as_ref()

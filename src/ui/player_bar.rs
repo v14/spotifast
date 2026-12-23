@@ -725,6 +725,34 @@ fn transport_id(ui: &mut egui::Ui, name: &'static str) -> egui::Id {
     ui.scope_id().with(("transport", name))
 }
 
+/// How long a song may take to start before the play button shows that it is
+/// loading. Until then the button stays a button, so a skip does not flash it.
+const SPINNER_DELAY: f64 = 0.6;
+
+/// Whether `uri` has been `waiting` to start for longer than a moment. Each
+/// song of a run of skips gets its own moment.
+fn slow_to_start(ui: &egui::Ui, waiting: bool, uri: &str) -> bool {
+    let id = ui.scope_id().with("waiting-to-start");
+    if !waiting {
+        ui.data_mut(|data| data.remove::<(String, f64)>(id));
+        return false;
+    }
+    let time = ui.input(|input| input.time);
+    let since = ui
+        .data(|data| data.get_temp::<(String, f64)>(id))
+        .filter(|(waiting_for, _)| waiting_for == uri)
+        .map(|(_, since)| since);
+    if since.is_none() {
+        ui.data_mut(|data| data.insert_temp(id, (uri.to_string(), time)));
+    }
+    let left = SPINNER_DELAY - (time - since.unwrap_or(time));
+    if left > 0.0 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
+    left <= 0.0
+}
+
 fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect) {
     let palette = app.palette;
     // Everything here is placed with explicit rects: egui's implicit rows
@@ -811,7 +839,8 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     }
 
     let disc = slot(widths[2]);
-    if loading || app.any_play_pending() {
+    let waiting = loading || app.any_play_pending();
+    if slow_to_start(ui, waiting, now.map_or("", |now| now.uri.as_str())) {
         let mut cell = centered(ui, disc);
         theme::circle_spinner(
             &mut cell,
@@ -1430,5 +1459,36 @@ mod player_bar_tint_tests {
     fn the_full_screen_button_goes_when_the_bar_is_tight() {
         assert!(full_screen_button_fits(320.0));
         assert!(!full_screen_button_fits(200.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A skip that starts at once never flashes the spinner, however many
+    /// follow each other; a song that keeps waiting shows it.
+    #[test]
+    fn the_play_button_spins_only_for_a_song_that_keeps_waiting() {
+        let ctx = egui::Context::default();
+        let frame = |time: f64, waiting: bool, uri: &str| {
+            let mut slow = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| slow = slow_to_start(ui, waiting, uri),
+            );
+            output.textures_delta.clear();
+            slow
+        };
+        assert!(!frame(1.0, true, "a"));
+        assert!(!frame(1.5, true, "a"));
+        assert!(!frame(1.55, true, "b"), "the next song has its own moment");
+        assert!(!frame(2.0, true, "b"));
+        assert!(frame(2.2, true, "b"));
+        assert!(!frame(2.3, false, "b"), "it started");
+        assert!(!frame(2.4, true, "b"));
     }
 }

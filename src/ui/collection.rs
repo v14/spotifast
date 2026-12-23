@@ -322,6 +322,21 @@ pub struct Actions<'a> {
     pub plays_shown_rows: bool,
 }
 
+/// The row to load next: the first on screen that is `missing`, then the
+/// nearest below the screen, then the nearest above it.
+fn nearest_missing(
+    rows: &fastframe_ui::TablePrefetch,
+    missing: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let above = rows.rows.start..rows.visible.start;
+    let below = rows.visible.end..rows.rows.end;
+    rows.visible
+        .clone()
+        .chain(below)
+        .chain(above.rev())
+        .find(|&row| missing(row))
+}
+
 /// The big play button and its neighbours; returns the filter text if a
 /// filter field was shown.
 pub fn actions_row(
@@ -1414,14 +1429,13 @@ impl fastframe_ui::TableDelegate for SongRows<'_, '_> {
 
     fn prefetch(&mut self, rows: &fastframe_ui::TablePrefetch) {
         let view = self.view;
-        // The first row on screen the loaded windows do not cover.
-        if let Some(row) = rows
-            .visible
-            .clone()
-            .find(|&row| (view.item_index)(row).is_none() && !view.unavailable(row))
-        {
-            self.missing = Some(row as u32);
-        }
+        // The first row on screen the loaded windows do not cover, or else
+        // the nearest one a scroll is about to bring in. The nearest always
+        // extends the window on screen; a farther one could swap it out.
+        self.missing = nearest_missing(rows, |row| {
+            (view.item_index)(row).is_none() && !view.unavailable(row)
+        })
+        .map(|row| row as u32);
         // The covers of the rows a screenful past each edge load before a
         // scroll brings them in (`prefetch_covers`).
         self.near = rows.rows.clone();
@@ -4067,6 +4081,21 @@ mod tests {
             "missing artwork keeps its placeholder"
         );
         assert_eq!(images.thumbnail, None);
+    }
+
+    #[test]
+    fn rows_about_to_scroll_in_load_after_the_ones_on_screen() {
+        // Songs 50 to 99 are loaded.
+        let missing = |row: usize| !(50..100).contains(&row);
+        let next = |visible, rows| {
+            nearest_missing(&fastframe_ui::TablePrefetch { visible, rows }, missing)
+        };
+        assert_eq!(next(60..75, 50..90), None);
+        assert_eq!(next(75..90, 60..105), Some(100), "just below the screen");
+        assert_eq!(next(60..75, 45..90), Some(49), "just above the screen");
+        assert_eq!(next(55..90, 20..125), Some(100), "below comes first");
+        assert_eq!(next(95..110, 80..125), Some(100), "on screen");
+        assert_eq!(next(45..60, 30..75), Some(45), "on screen");
     }
 
     #[test]

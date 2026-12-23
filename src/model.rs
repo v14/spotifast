@@ -835,7 +835,13 @@ pub struct SearchState {
     pub committed: String,
     pub serial: u64,
     pub results: Loadable<SearchResults>,
+    /// The search the results answer. Behind `serial` while the results of
+    /// the query before stay in place for the next answer.
     pub results_serial: u64,
+    /// The query the results answer.
+    pub results_query: String,
+    /// When the committed query was asked for.
+    pub asked_at: Option<Instant>,
     pub playlists: Option<(u64, crate::api::models::Page<Playlist>)>,
     pub catalogue_pending: bool,
     pub playlists_pending: bool,

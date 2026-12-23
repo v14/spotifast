@@ -391,7 +391,7 @@ fn new_releases(app: &mut App, ui: &mut egui::Ui) {
         &gettext(app.locale, "New releases"),
         |ui| {
             if albums.is_empty() && loading {
-                widgets::loading_row(ui, &palette, app.locale);
+                widgets::skeleton_cards(ui, &palette, app.locale, 7, false);
             } else if albums.is_empty()
                 && let Some(message) = &failure
             {

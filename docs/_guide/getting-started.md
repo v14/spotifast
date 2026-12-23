@@ -93,7 +93,11 @@ You can rename it in Settings.
   macOS).
 - **Play and Pause fade.** With the default audio settings, music played on
   this computer fades in or out to avoid a hard cut.
-- **Play buttons show progress.** The button spins until Spotify responds.
+- **Play buttons show progress.** The button spins until Spotify responds. In
+  the player bar it spins only when a song takes more than a moment to start,
+  and pauses or plays until then.
+- **Search results stay while you type.** They change when Spotify answers the
+  new search.
 - **Pages keep their shape while they load.** Until Spotify answers, grey
   rows and cards in the shape of the songs, albums and playlists to come
   stand in for them. A list that is loading more at its end still shows

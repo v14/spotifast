@@ -46,6 +46,9 @@ const REMOTE_FRESH: Duration = Duration::from_secs(60);
 const FRIENDS_POLL: Duration = Duration::from_secs(15);
 const DEVICES_FRESH: Duration = Duration::from_secs(12);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(280);
+/// How long the results of the query before stay in place while Spotify
+/// answers a new one. A search kept waiting longer shows that it is loading.
+const SEARCH_RESULTS_HOLD: Duration = Duration::from_secs(2);
 /// Spotify's search answers offsets up to 1000 and no further.
 const MAX_SEARCH_OFFSET: u32 = 1000;
 /// How long a suspend or the end of the session waits for pending file
@@ -222,12 +225,12 @@ struct TrackIntent {
     position_ms: u32,
     at: Instant,
     confirmation: TrackConfirmation,
-}
-
-/// The row a song was started from, so a list holding that song more than
     /// Songs asked for on the way to this one and left before the engine
     /// reported them. One of these starting is old news.
     passed: Vec<String>,
+}
+
+/// The row a song was started from, so a list holding that song more than
 /// once marks only the copy that was chosen.
 struct PlayedRow {
     /// The playlist, album or collection the row belongs to.
@@ -2365,9 +2368,6 @@ impl App {
                 mismatches: 0,
             },
         };
-        self.intent_track = Some(TrackIntent {
-            uri,
-            position_ms,
         let passed = match self.intent_track.take() {
             Some(before)
                 if before.confirmation == TrackConfirmation::Local
@@ -2380,12 +2380,15 @@ impl App {
             }
             _ => Vec::new(),
         };
+        self.intent_track = Some(TrackIntent {
+            uri,
+            position_ms,
             at: Instant::now(),
             confirmation,
+            passed,
         });
     }
 
-            passed,
     /// Whether the song the user asked for is still shown over what a
     /// playback surface reports. It is for a few seconds, while a play
     /// waits for the engine, and for as long as this computer's engine is
@@ -2400,10 +2403,6 @@ impl App {
                 && self.local.loading_uri.as_deref() == Some(intent.uri.as_str()))
     }
 
-    /// The local engine is the playback authority. A real track change wins
-    /// even when the queue's optimistic guess named a different track. The
-    /// caller rules out songs that were [passed already](Self::passed_already).
-    fn reconcile_local_track_intent(&mut self, track_changed: bool, reported: Option<&str>) {
     /// Whether the engine starting `uri` is a song the user has already
     /// skipped past, still loading when they moved on. The one they chose
     /// stays shown.
@@ -2416,6 +2415,10 @@ impl App {
         })
     }
 
+    /// The local engine is the playback authority. A real track change wins
+    /// even when the queue's optimistic guess named a different track. The
+    /// caller rules out songs that were [passed already](Self::passed_already).
+    fn reconcile_local_track_intent(&mut self, track_changed: bool, reported: Option<&str>) {
         let settled = self.intent_track.as_ref().is_some_and(|intent| {
             matches!(intent.confirmation, TrackConfirmation::Local)
                 && (track_changed || reported == Some(intent.uri.as_str()))
@@ -4281,15 +4284,15 @@ impl App {
             self.local.volume = volume;
         }
         if track_changed {
-            self.on_now_playing_changed();
-        }
-        if reconnected {
             let start_pending = self.queue_start_pending.clone();
-            self.replay_queued_play();
+            self.on_now_playing_changed();
             if passed {
                 // The queue already moved for the song that comes next.
                 self.queue_start_pending = start_pending;
             }
+        }
+        if reconnected {
+            self.replay_queued_play();
             // Retry names requested before the session connected.
             let unresolved: Vec<String> = self
                 .user_names
@@ -8297,18 +8300,48 @@ impl App {
         self.search.catalogue_pending = !query.is_empty();
         self.search.playlists_pending = false;
         self.search.more = None;
-        // Results and their query change together. In particular, a failed
-        // new query must never inherit the previous query's songs.
-        self.search.results = if query.is_empty() {
-            Loadable::NotLoaded
-        } else {
-            Loadable::Loading
-        };
+        self.search.asked_at = Some(Instant::now());
+        // The results of the query before stay in place until the answer
+        // replaces them (`search_results_held`), so typing never blanks the
+        // page. A failed query clears them (`search_failed`): it must never
+        // inherit the previous query's songs.
+        if query.is_empty() {
+            self.search.results = Loadable::NotLoaded;
+        } else if self
+            .search
+            .results
+            .get()
+            .is_none_or(|results| results.is_empty())
+        {
+            self.search.results = Loadable::Loading;
+        }
         // An empty query also cancels requests waiting on Spotify's quota.
         self.backend.api(ApiRequest::Search {
             query,
             serial: self.search.serial,
         });
+    }
+
+    /// Whether the results answer the committed query, rather than the one
+    /// before it.
+    pub(crate) fn search_results_current(&self) -> bool {
+        self.search.results_serial == self.search.serial
+    }
+
+    /// Whether the results of the query before are still shown while Spotify
+    /// answers the committed one.
+    pub(crate) fn search_results_held(&self) -> bool {
+        !self.search_results_current()
+            && self.search.catalogue_pending
+            && self
+                .search
+                .asked_at
+                .is_some_and(|at| at.elapsed() < SEARCH_RESULTS_HOLD)
+            && self
+                .search
+                .results
+                .get()
+                .is_some_and(|results| !results.is_empty())
     }
 
     /// A search the debounce started while the user may still be typing.
@@ -8365,12 +8398,15 @@ impl App {
         let Some((serial, page)) = self.search.playlists.as_ref() else {
             return;
         };
-        if *serial != self.search.serial {
+        // Playlists alone would replace the page shown, and the songs replace
+        // it again a moment later.
+        if *serial != self.search.serial || self.search_results_held() {
             return;
         }
         if self.search.results_serial != *serial || self.search.results.get().is_none() {
             self.search.results = Loadable::Loaded(Default::default());
             self.search.results_serial = *serial;
+            self.search.results_query = self.search.committed.clone();
         }
         if let Some(results) = self.search.results.get_mut() {
             results.playlists = Some(page.clone());
@@ -8383,11 +8419,15 @@ impl App {
             Some(previous) => format!("{previous}\n{message}"),
             None => message,
         });
-        if self.search.results_serial != self.search.serial
-            && !self.search.catalogue_pending
-            && !self.search.playlists_pending
-        {
-            self.search.results = Loadable::Failed(self.search.error.clone().unwrap());
+        if !self.search_results_current() {
+            self.search.results = if self.search.catalogue_pending || self.search.playlists_pending
+            {
+                Loadable::Loading
+            } else {
+                Loadable::Failed(self.search.error.clone().unwrap())
+            };
+            // Playlists that waited for the songs show without them.
+            self.show_search_playlists();
         }
     }
 
@@ -10170,8 +10210,14 @@ impl App {
                             .collect();
                         self.request_contains(uris);
                         self.remember_search(&query);
+                        // Held results kept the page's height, and with it
+                        // how far down it was scrolled.
+                        if !self.search_results_current() && self.page() == &Page::Search {
+                            self.restore_scroll = Some((Page::Search.encode(), 0.0));
+                        }
                         self.search.results = Loadable::Loaded(results);
                         self.search.results_serial = serial;
+                        self.search.results_query = query;
                         self.show_search_playlists();
                     }
                     Err(error) => self.search_failed(&gettext(self.locale, "Search"), error),
@@ -21682,52 +21728,6 @@ mod tests {
         );
     }
 
-    /// Remote state is polled rather than pushed. Ignore a poll already in
-    /// flight and one lagging answer, then accept a second report.
-    #[test]
-    fn remote_track_intent_waits_for_a_fresh_confirming_poll() {
-        let mut app = headless_app();
-        app.local_ready = false;
-        app.selected_device = Some("phone".into());
-        app.remote_poll_seq = 7;
-        app.expect_track("spotify:track:wanted".into(), 0);
-
-        app.reconcile_remote_track_intent(7, Some("spotify:track:old"));
-        assert!(
-            app.intent_track.is_some(),
-            "the in-flight poll predates the command"
-        );
-
-        app.reconcile_remote_track_intent(8, Some("spotify:track:old"));
-        assert!(
-            app.intent_track.is_some(),
-            "one stale Spotify answer is retried"
-        );
-
-        app.reconcile_remote_track_intent(9, Some("spotify:track:actual"));
-        assert!(
-            app.intent_track.is_none(),
-            "the second fresh report settles playback"
-        );
-    }
-
-    /// Going back cancels Next's speculative destination, even when both
-    /// commands arrive before the engine has reported either track change.
-    #[test]
-    fn previous_discards_an_unconfirmed_next_marker() {
-        let ctx = egui::Context::default();
-        let mut app = headless_app();
-        app.local.track = Some(crate::player::LocalTrack {
-            uri: "spotify:track:a".into(),
-            ..Default::default()
-        });
-        app.local.playback = Playback::Playing;
-        app.queue = loaded_queue("spotify:track:a", &["spotify:track:b"]);
-
-        app.apply(Action::Next, &ctx);
-        assert_eq!(
-            app.current_track_uri().as_deref(),
-            Some("spotify:track:b"),
     /// The engine starting `uri`, as it reports a song that finished loading.
     fn engine_starts(app: &mut App, uri: &str) {
         let mut state = app.local.clone();
@@ -21826,6 +21826,52 @@ mod tests {
         );
     }
 
+    /// Remote state is polled rather than pushed. Ignore a poll already in
+    /// flight and one lagging answer, then accept a second report.
+    #[test]
+    fn remote_track_intent_waits_for_a_fresh_confirming_poll() {
+        let mut app = headless_app();
+        app.local_ready = false;
+        app.selected_device = Some("phone".into());
+        app.remote_poll_seq = 7;
+        app.expect_track("spotify:track:wanted".into(), 0);
+
+        app.reconcile_remote_track_intent(7, Some("spotify:track:old"));
+        assert!(
+            app.intent_track.is_some(),
+            "the in-flight poll predates the command"
+        );
+
+        app.reconcile_remote_track_intent(8, Some("spotify:track:old"));
+        assert!(
+            app.intent_track.is_some(),
+            "one stale Spotify answer is retried"
+        );
+
+        app.reconcile_remote_track_intent(9, Some("spotify:track:actual"));
+        assert!(
+            app.intent_track.is_none(),
+            "the second fresh report settles playback"
+        );
+    }
+
+    /// Going back cancels Next's speculative destination, even when both
+    /// commands arrive before the engine has reported either track change.
+    #[test]
+    fn previous_discards_an_unconfirmed_next_marker() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:a".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.queue = loaded_queue("spotify:track:a", &["spotify:track:b"]);
+
+        app.apply(Action::Next, &ctx);
+        assert_eq!(
+            app.current_track_uri().as_deref(),
+            Some("spotify:track:b"),
             "Next marks its queue head immediately"
         );
 
@@ -24399,10 +24445,7 @@ mod tests {
                     result: Ok(catalogue_answer()),
                 });
                 let serial = searching(&mut app, "new");
-                assert!(
-                    app.search.results.get().is_none(),
-                    "old songs cannot label a new query"
-                );
+                assert!(app.search_results_held(), "the page does not blank");
                 let failure = if playlists_fail {
                     ApiResponse::SearchPlaylists {
                         query: "new".into(),
@@ -24447,6 +24490,53 @@ mod tests {
                 app.backend.shutdown();
             }
         }
+    }
+
+    /// Each pause in typing starts a search. The page keeps the results it
+    /// shows until the songs of the next one are there.
+    #[test]
+    fn the_last_results_stay_until_the_next_songs_arrive() {
+        let mut app = test_app("search-held");
+        app.open(Page::Search);
+        let old = searching(&mut app, "bon");
+        app.handle_api(ApiResponse::Search {
+            query: "bon".into(),
+            serial: old,
+            result: Ok(catalogue_answer()),
+        });
+        assert!(app.search_results_current());
+
+        let serial = searching(&mut app, "bonobo");
+        assert!(app.search_results_held());
+        assert_eq!(app.search.results_query, "bon");
+        assert!(app.can_load_more_search().is_none());
+
+        // Playlists alone do not take the songs away.
+        app.handle_api(ApiResponse::SearchPlaylists {
+            query: "bonobo".into(),
+            serial,
+            result: Ok(search_page("new")),
+        });
+        assert!(app.search_results_held());
+        assert!(app.search.results.get().unwrap().playlists.is_none());
+
+        app.restore_scroll = None;
+        app.handle_api(ApiResponse::Search {
+            query: "bonobo".into(),
+            serial,
+            result: Ok(catalogue_answer()),
+        });
+        assert!(app.search_results_current() && !app.search_results_held());
+        assert_eq!(app.search.results_query, "bonobo");
+        let shown = app.search.results.get().unwrap();
+        assert_eq!(shown.playlists.as_ref().unwrap().items[0].id, "new");
+        assert_eq!(app.restore_scroll, Some((Page::Search.encode(), 0.0)));
+
+        // A search Spotify keeps waiting shows that it is loading.
+        searching(&mut app, "bonobo live");
+        app.search.asked_at = Some(Instant::now() - SEARCH_RESULTS_HOLD);
+        assert!(!app.search_results_held() && !app.search_results_current());
+        app.backend.shutdown();
     }
 
     #[test]
